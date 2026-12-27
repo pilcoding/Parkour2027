@@ -1,0 +1,296 @@
+================================================================================
+SPECIFICATION TECHNIQUE — rl_robot/Env.py
+Compatibilite complete avec rl_robot/Models.py, rl_robot/Train.py, rl_robot/Eval.py
+et le checkpoint pre-entraine rl_robot/models/policy.pth (56D -> 8D, 256-256-128)
+================================================================================
+
+1. EXPORTS MODULE-LEVEL REQUIS (from Env import ...)
+--------------------------------------------------------------------------------
+Importes directement par Train.py et Eval.py :
+
+  STATE_DIM      : int   = 56   (ou > 56 avec expansion zero-init dans Models.py)
+  ACTION_DIM     : int   = 8
+  PHYSICS_CONFIG : dict  (serialisable JSON, stocke dans chaque checkpoint .pth/.json)
+  class Env
+
+  Fonctions de configuration de curriculum importees par Train.py :
+    - configure_curriculum_level(env, level, ep_rng) -> str
+    - configure_jump_finetune_level(env, level, ep_rng) -> str
+    - configure_stage1_level(env, level, ep_rng) -> str
+    - configure_stage2_level(env, level, ep_rng) -> str
+    - configure_stage3_level(env, level, ep_rng) -> str
+    - configure_stage5_level(env, level, ep_rng) -> str
+    - configure_stage6_level(env, level, ep_rng) -> str
+
+
+
+2. CONSTRUCTEUR Env.__init__ ET ATTRIBUTS D'INSTANCE REQUIS
+--------------------------------------------------------------------------------
+Signature attendue par Train.py et Eval.py :
+
+  Env(
+      render_mode=False,
+      max_steps=3000,
+      terrain_mode="flat",
+      enable_obstacles=True,
+      randomize_obstacles=True,
+      num_obstacles=12,
+      spacing_range=(450.0, 1100.0),
+      box_h_range=(40.0, 85.0),
+      box_w_range=(180.0, 320.0),
+      gap_range=(60.0, 125.0),
+      rough_amp=12.0,
+      step_h_range=(12.0, 18.0),
+      enable_perturbations=False,
+  )
+
+Attributs lus/ecrits par _snapshot_cfg / _apply_cfg (PLR dans Train.py) :
+  - default_terrain_mode : str
+  - terrain_mode         : str
+  - enable_obstacles     : bool
+  - randomize_obstacles  : bool
+  - num_obstacles        : int
+  - spacing_range        : tuple[float, float]
+  - box_h_range          : tuple[float, float]
+  - box_w_range          : tuple[float, float]
+  - gap_range            : tuple[float, float]
+  - rough_amp            : float
+  - step_h_range         : tuple[float, float]
+  - enable_perturbations : bool
+  - _train_family        : str
+  - _curriculum_level    : int
+
+Attributs lus par Train.py et Eval.py pendant/apres les episodes :
+  - current_step         : int
+  - start_x              : float
+  - torso                : objet exposant :
+                             torso.position.x : float
+                             torso.position.y : float
+                             torso.velocity.x : float
+                             torso.angle      : float (rad)
+                           (ou None avant reset)
+  - obstacle_positions   : list[float]
+  - obstacle_heights     : dict[float, float]  (ecrit par Eval.py en mode vis2)
+  - obstacle_widths      : dict[float, float]  (ecrit par Eval.py en mode vis2)
+  - cleared_count        : int
+  - clean_cleared_count  : int
+  - landed_count         : int
+  - stairs_cleared_count : int
+  - chassis_box_hits     : int
+  - thigh_box_hits       : int
+  - shin_wall_hits       : int
+  - last_fallen          : bool
+  - last_stuck           : bool
+  - last_head_grind      : bool
+  - last_timeout         : bool
+  - last_info            : dict contenant au minimum les cles lues par Eval.py :
+                             "pitch_deg" : float
+                             "height_px" : float
+                             "vx"        : float
+
+
+3. METHODES PUBLIQUES ET SEMI-PUBLIQUES REQUISES
+--------------------------------------------------------------------------------
+  reset(randomize=False, seed=None) -> np.ndarray[float32, (STATE_DIM,)]
+    Reinitialise le moteur physique, le terrain, les compteurs, les flags
+    last_* et retourne l'observation initiale (float32, finie, sans NaN/Inf).
+
+  step(action) -> tuple[np.ndarray[float32, (STATE_DIM,)], float, bool]
+    - action : array-like de taille ACTION_DIM=8 dans [-1.0, 1.0] (clipe en interne).
+    - Avance la simulation d'un pas de controle (dt = 1/60 s, 4 sous-pas physiques).
+    - Met a jour self.last_info et tous les compteurs/flags last_*.
+    - Retourne (obs, reward, done).
+      done = bool(last_fallen or last_stuck or last_head_grind or last_timeout).
+
+  close() -> None
+    Libere les ressources moteur / fenetre de rendu (appel systematiquement en fin
+    de worker et d'evaluation).
+
+  Methodes appelees par Eval.py (specifiques a l'evaluation courante) :
+    - _get_obs() -> np.ndarray[float32, (STATE_DIM,)]
+    - _rebuild_obstacles(positions: list[float]) -> None
+    - _count_foot_contacts() -> tuple[int, list[float]]  # (nb_contacts, [c0,c1,c2,c3] in {0.0,1.0})
+    - get_surface_height(x: float) -> float              # altitude surface (repere ecran: y vers le bas)
+
+
+4. CONVENTION DE REPERE ET UNITES (CRITIQUE POUR TRANSFERER policy.pth)
+--------------------------------------------------------------------------------
+Le checkpoint rl_robot/models/policy.pth contient un normaliseur RunningNorm fige
+(obs_norm.mean, obs_norm.var) calibre sur les conventions suivantes :
+
+  Echelle : 1 px = 0.01 m  (100 px = 1.0 m)
+  Repere 2D original (Pymunk/Pygame) :
+    - +X : vers l'avant (droite)
+    - +Y : vers le BAS (gravite = +981 px/s^2 = +9.81 m/s^2)
+    - angle > 0 : rotation HORAIRE (nez vers le bas / piquer)
+    - angle < 0 : rotation ANTI-HORAIRE (nez vers le haut / cabrer)
+
+  CONVERSION POUR UN MOTEUR SI CLASSIQUE (+Z vers le haut, ex. MuJoCo/PyBullet) :
+    Soit (x_m, z_m) en metres avec +Z vers le haut et pitch_up > 0 nez vers le haut :
+      - hauteur_m = z_torso - z_surface_under_torso
+      - angle_policy = -pitch_up                 (positif = nez vers le bas)
+      - w_policy     = -pitch_rate_up            (rad/s)
+      - vx_policy_m  = +vx_m                     (m/s, positif vers l'avant)
+      - vy_policy_m  = -vz_m                     (m/s, positif vers le bas)
+      - q_hip, q_knee : voir convention articulaire section 6 (meme sens trigo que
+        angle_policy : q > 0 = rotation horaire en vue profil gauche->droite).
+
+
+5. VECTEUR D'OBSERVATION EXACT (56 DIMENSIONS, float32)
+--------------------------------------------------------------------------------
+Ordre strict attendu par rl_robot/models/policy.pth :
+
+  Index   Nom               Formule (unites px)              Equivalent SI (m, rad, s)
+  ------------------------------------------------------------------------------------
+  [0]     hauteur           (surf_y(tx) - ty) / 100.0        z_torso - z_surf(x)   [m]
+  [1]     sin_a             sin(angle)                       sin(angle_policy)
+  [2]     cos_a             cos(angle)                       cos(angle_policy)
+  [3]     w                 torso_ang_vel / 10.0             w_policy / 10.0       [rad/s / 10]
+  [4]     vx                torso_vx / 100.0                 vx_m                  [m/s]
+  [5]     vy                torso_vy / 100.0                 -vz_m                 [m/s]
+
+  [6..13] joint_angles (8)  Pour i in {0, 1, 2, 3} (AV1, AV2, AR1, AR2) :
+            [6 + 2*i]       q_hip_i  = thigh[i].angle - torso.angle         [rad]
+            [7 + 2*i]       q_knee_i = shin[i].angle  - thigh[i].angle      [rad]
+
+  [14..21] joint_vels (8)   Pour i in {0, 1, 2, 3} :
+            [14 + 2*i]      dq_hip_i  = (thigh[i].w - torso.w) / 10.0       [rad/s / 10]
+            [15 + 2*i]      dq_knee_i = (shin[i].w  - thigh[i].w) / 10.0    [rad/s / 10]
+
+  [22..25] contacts (4)     Pour i in {0, 1, 2, 3} : 1.0 si pied au sol (dist <= 0.06 m), sinon 0.0
+
+  [26..33] prev_action (8)  Dernier vecteur action u_{t-1} clippe dans [-1.0, 1.0]
+
+  [34..49] scan_1d (16)     Profil de hauteur relatif au torse sur 16 abscisses
+                            SCAN_OFFSETS_M = (-0.45, -0.20, 0.00, 0.20, 0.40, 0.60,
+                                              0.80, 1.00, 1.25, 1.50, 1.75, 2.00,
+                                              2.30, 2.60, 2.95, 3.30) m
+                            val_k = clip(z_surf(tx + dx_k) - (z_torso - 0.52), -1.5, 1.5)
+                            (sur plat a hauteur nominale z_torso=0.52 m : val_k == 0.0 ;
+                             obstacle de +0.65 m devant : val_k == +0.65)
+
+  [50..55] geom_6 (6)       Geometrie du prochain obstacle / rebord (nez a +0.445 m local) :
+            [50] dist_front  clip((x_front - x_nose) / 3.0, -0.5, 1.5)   (defaut sans obstacle: 1.5)
+            [51] dist_back   clip((x_back  - x_nose) / 3.0, -0.5, 2.0)   (defaut sans obstacle: 2.0)
+            [52] next_box_h  clip(z_top_next - z_surf_here, -1.0, 1.5)   (defaut sans obstacle: 0.0)
+            [53] on_box      1.0 si sur plateforme surelevee (> 0.08 m), sinon 0.0
+            [54] dist_drop   clip((x_drop - x_nose) / 3.0, -0.5, 1.5)    (defaut sans chute: 1.5)
+            [55] drop_depth  clip(profondeur_chute_m, 0.0, 1.5)          (defaut sans chute: 0.0)
+
+
+
+6. ESPACE D'ACTION (8D) ET CONTROLEUR PD BAS NIVEAU
+--------------------------------------------------------------------------------
+  Frequence de controle : CONTROL_HZ = 60 Hz (dt_ctrl = 1/60 s = 16.667 ms)
+  Sous-pas physiques    : PHYSICS_SUBSTEPS = 4 -> 240 Hz (dt_phys = 1/240 s = 4.167 ms)
+
+  Ordre des 4 pattes :
+    i = 0 : Avant 1 (attache hanche x = +0.27 m, z = 0)
+    i = 1 : Avant 2 (attache hanche x = +0.27 m, z = 0)
+    i = 2 : Arriere 1 (attache hanche x = -0.27 m, z = 0)
+    i = 3 : Arriere 2 (attache hanche x = -0.27 m, z = 0)
+    (en 2D, les 2 pattes avant et les 2 pattes arriere partagent le meme plan,
+     sans collision interne entre les 9 corps du robot.)
+
+  Posture nominale (IK a x=0, z_foot=0.46 m, genou plie vers l'arriere) :
+    Q_HIP_NOM  = +0.606885 rad (+34.77 deg)
+    Q_KNEE_NOM = -1.213770 rad (-69.54 deg)
+
+  Decodage action u_t in [-1, 1]^8 (1 fois par pas de controle a 60 Hz) :
+    u_t = clip(action, -1.0, 1.0)
+    Pour i in {0, 1, 2, 3} :
+      raw_hip_i  = Q_HIP_NOM  + 1.15 * u_t[2*i]
+      raw_knee_i = clip(Q_KNEE_NOM + 1.15 * u_t[2*i + 1], -2.55, -0.15)
+    Filtre passe-bas EMA (alpha = 0.70) :
+      target_angles = 0.70 * raw + 0.30 * target_angles
+      (initialise a [Q_HIP_NOM, Q_KNEE_NOM] * 4 au reset, +/- 0.05 rad si randomize=True)
+
+  Loi PD newtonienne (appliquee a chaque sous-pas a 240 Hz) :
+    En unites SI (N.m, rad, rad/s) :
+      kp_hip  = 22.0 N.m/rad     kd_hip  = 0.95 N.m.s/rad
+      kp_knee = 26.0 N.m/rad     kd_knee = 1.10 N.m.s/rad
+      max_torque = 32.0 N.m
+
+    (En unites internes px avec 1 px = 0.01 m : multiplier par 10^4 ->
+     kp_hip=220000, kd_hip=9500, kp_knee=260000, kd_knee=11000, max_torque=320000.)
+
+    Pour chaque patte i :
+      tau_h = clip(kp_hip  * (q_hip_target  - q_hip)  - kd_hip  * dq_hip,  -max_torque, max_torque)
+      tau_k = clip(kp_knee * (q_knee_target - q_knee) - kd_knee * dq_knee, -max_torque, max_torque)
+      Appliquer :
+        +tau_k sur shin[i], -tau_k sur thigh[i]
+        +tau_h sur thigh[i], -tau_h sur torso
+      (3e loi de Newton exacte : ZERO couple externe/skyhook, ZERO volant d'inertie,
+       hip_reaction_factor = 1.0 -> somme des couples internes strictement nulle.)
+
+
+7. GEOMETRIE, MASSES, INERTIES ET CONTACTS DU ROBOT (SI ET PX)
+--------------------------------------------------------------------------------
+  Masse totale : 7.00 kg (9 corps rigides : 1 torse + 4 cuisses + 4 tibias)
+  Gravite      : g = 9.81 m/s^2 (981.0 px/s^2)
+  Hauteur de spawn debout : 0.52 m (52.0 px) au-dessus du sol ; angle = 0 (+/- 0.04 rad)
+
+  1) Torse (torso) :
+     - Masse totale : 3.40 kg
+         * Segment chassis  : (-0.335, 0.0) -> (+0.375, 0.0) m, rayon 0.070 m, m = 2.60 kg
+         * Segment batterie : (-0.270, +0.070) -> (-0.070, +0.070) m (au-dessus du chassis),
+                              rayon 0.040 m, m = 0.80 kg
+     - CoG local   : (-0.040, 0.0) m  (legerement decale vers l'arriere)
+     - Inertie Izz : 0.19152 kg.m^2   (1915.24 kg.px^2)
+     - Extremite nez : (+0.445, 0.0) m
+     - Frottement  : mu = 0.9
+
+  2) Cuisse (thigh[0..3]) :
+     - Pivot hanche sur torse : (+0.27, 0.0) m pour i=0,1 ; (-0.27, 0.0) m pour i=2,3
+     - Segment     : (0, 0) -> (0, -0.28) m (longueur L1 = 0.28 m), rayon 0.040 m
+     - Masse       : 0.50 kg
+     - CoG local   : milieu du segment (0.14 m sous la hanche)
+     - Inertie Izz : 0.00567 kg.m^2   (56.67 kg.px^2)
+     - Frottement  : mu = 0.9
+
+  3) Tibia + pied (shin[0..3]) :
+     - Pivot genou : extremite basse de la cuisse (L1 = 0.28 m)
+     - Longueur totale L2 = 0.28 m (segment rigide 0 -> 0.228 m, rayon 0.035 m ;
+       course coussinet viscoelastique = 0.052 m jusqu'au bout du pied a 0.28 m,
+       sphere/cercle de pied rayon 0.035 m)
+     - Masse totale : 0.40 kg (0.35 + 0.01 + 0.04)
+     - CoG local    : 0.1341 m sous le genou
+     - Inertie Izz  : 0.00391 kg.m^2  (39.09 kg.px^2)
+     - Frottement corps : mu = 0.9 ; sol / objets : mu = 1.0
+
+  4) Modele de contact pied (si reproduit analytiquement) :
+     - Penetration normale pen_n (m) dans le repere normal/tangent local (n, t) :
+         fn = clip(12500.0 * pen_n - 110.0 * v_n, 0.0, 950.0)    [N]
+         ft = clip(-220.0 * v_t, -1.0 * fn, +1.0 * fn)           [N, cone de Coulomb mu=1.0]
+     - Dans un moteur a contacts rigides natifs (MuJoCo/Box2D/Bullet) :
+       utiliser sol/pied avec mu = 1.0, faible restitution (~0.0), et une compliance
+       de contact legere (ex. MuJoCo solref ~ [0.015, 1.0]) pour eviter les rebonds secs.
+     - IMPORTANT : desactiver les auto-collisions entre les 9 corps du robot (group=1).
+
+
+8. TERMINAISON, RECOMPENSE ET ADAPTATION A LA TACHE CIBLE
+--------------------------------------------------------------------------------
+  Conditions de chute (a conserver pour la stabilite) :
+    - Chute immediate si hauteur_m < 0.10 m ou |angle| > 105 deg (1.8326 rad).
+    - Chute douce si hauteur_m <= 0.55 m et (hauteur_m < 0.18 m ou |angle| > 65 deg)
+      pendant 10 pas consecutifs.
+    - Timeout si current_step >= max_steps.
+
+  Checklist minimale pour faire tourner Train.py des que rl_robot/Env.py est ecrit :
+    [1] Implementer les exports section 1 (STATE_DIM, ACTION_DIM, PHYSICS_CONFIG, Env,
+        fonctions configure_*).
+    [2] Verifier le signe des angles/vitesses (section 4) et l'ordre des 56D (section 5)
+        en testant policy.pth en zero-shot sur sol plat : le robot doit marcher droit
+        vers +X sans tomber des le premier essai (test de conformite physique !).
+    [3] Si STATE_DIM > 56 (ex: ajout position/vitesse/masse de la caisse a pousser + cible),
+        lancer Train.py avec :
+          --init-from rl_robot/models/policy.pth --init-log-std-max -0.50
+          --critic-warmup 6 --freeze-norm-frac 0.70
+        (note : ne PAS geler obs_norm a 0.0 si de nouvelles features >= 56 sont ajoutees,
+         ou initialiser manuellement obs_norm sur les nouvelles dimensions).
+    [4] Adapter la recompense (step / _compute_reward) a l'objectif cible (approche de
+        l'objet, contact controle, deplacement de l'objet vers la cible, stabilite du torse,
+        effort articulaire).
+    [5] Adapter Eval.py (scenarios et score_policy) si les suites d'evaluation (val42/test100)
+        ne s'appliquent plus au nouvel environnement.
+================================================================================
